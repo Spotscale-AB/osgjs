@@ -436,6 +436,24 @@ var terminateWorkers = function() {
 };
 
 /**
+ * Sets how long the transcode workers may go without a request before they are terminated to
+ * free their memory, around 20 MB each. They start again on the next .ktx2 texture.
+ * The default is 15 seconds.
+ * @param {number} milliseconds the idle time, 0 to keep the workers for the whole session
+ */
+var setIdleTimeout = function(milliseconds) {
+    ktx2Worker.instance().setIdleTimeout(milliseconds);
+};
+
+/**
+ * @returns {number} the number of transcode workers currently running, 0 when they have been
+ *          terminated, e.g. after being idle, or when transcoding happens on the main thread
+ */
+var getRunningWorkerCount = function() {
+    return ktx2Worker.instance().getRunningWorkerCount();
+};
+
+/**
  * @param {boolean} alpha whether the source has an alpha channel
  * @returns {string} the transcode target that would be used, for logging and debugging
  */
@@ -496,6 +514,8 @@ export default {
     init: initKTX2,
     setWorkerCount: setWorkerCount,
     terminateWorkers: terminateWorkers,
+    setIdleTimeout: setIdleTimeout,
+    getRunningWorkerCount: getRunningWorkerCount,
     getTranscodeTargetName: getTranscodeTargetName,
     getTranscodeStats: getTranscodeStats,
     getTranscodeSummary: getTranscodeSummary,

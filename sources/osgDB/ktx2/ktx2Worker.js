@@ -30,6 +30,16 @@ var getDefaultWorkerCount = function() {
     return Math.max(1, Math.min(DEFAULT_MAX_WORKER_COUNT, cores - 1));
 };
 
+// How long, in milliseconds, the pool may go without a transcode request before its workers are
+// terminated. Each worker holds its own V8 isolate and a wasm heap of at least 16 MiB, around
+// 20 MB in all, so a full pool costs some 80 MB of RAM for as long as it lives. Once the pager
+// has settled there is nothing left to transcode, and the pool starts again on the next .ktx2
+// texture, at the price of compiling the wasm module once per worker.
+var DEFAULT_IDLE_TIMEOUT = 15000;
+
+// setTimeout fires at once for a delay that does not fit in a signed 32 bit integer
+var MAX_TIMEOUT = 2147483647;
+
 //
 // The worker message loop. Stringified into the worker source, so like createKtx2Core its body
 // must be self contained. The only things it may reach for are what the two other pieces of the
@@ -181,6 +191,8 @@ var Ktx2WorkerPool = function() {
     this._workerCount = undefined;
     this._objectUrl = undefined;
     this._disabled = false;
+    this._idleTimeout = DEFAULT_IDLE_TIMEOUT;
+    this._idleTimer = undefined;
 };
 
 Ktx2WorkerPool.prototype = {
@@ -201,6 +213,25 @@ Ktx2WorkerPool.prototype = {
     },
 
     /**
+     * Sets how long the pool may go without a transcode request before its workers are
+     * terminated to free their memory. They start again on the next transcode.
+     * @param {number} milliseconds the idle time, 0 (or anything but a positive number) to keep
+     *        the workers for the whole session
+     */
+    setIdleTimeout: function(milliseconds) {
+        this._idleTimeout =
+            typeof milliseconds === 'number' && milliseconds > 0
+                ? Math.min(milliseconds, MAX_TIMEOUT)
+                : 0;
+        // Restart the countdown with the new value, or stop it
+        this._scheduleIdleTermination();
+    },
+
+    getIdleTimeout: function() {
+        return this._idleTimeout;
+    },
+
+    /**
      * @returns {boolean} true if a transcode request would be handled by a worker
      */
     isAvailable: function() {
@@ -208,10 +239,46 @@ Ktx2WorkerPool.prototype = {
     },
 
     /**
+     * @returns {number} the number of workers currently running
+     */
+    getRunningWorkerCount: function() {
+        return this._workers.length;
+    },
+
+    _hasPending: function() {
+        for (var id in this._pending) {
+            if (this._pending.hasOwnProperty(id)) return true;
+        }
+        return false;
+    },
+
+    _cancelIdleTermination: function() {
+        if (this._idleTimer === undefined) return;
+        window.clearTimeout(this._idleTimer);
+        this._idleTimer = undefined;
+    },
+
+    // Starts the countdown to terminating the workers, if they are up and have nothing to do
+    _scheduleIdleTermination: function() {
+        this._cancelIdleTermination();
+        if (this._idleTimeout <= 0 || this._workers.length === 0 || this._hasPending()) return;
+
+        var self = this;
+        this._idleTimer = window.setTimeout(function() {
+            self._idleTimer = undefined;
+            // transcode cancels the countdown, so this only guards against a request that
+            // slipped in some other way
+            if (self._hasPending()) return;
+            self.terminate();
+        }, this._idleTimeout);
+    },
+
+    /**
      * Terminates every worker and rejects whatever was still in flight. The pool spins back up
      * on the next transcode.
      */
     terminate: function() {
+        this._cancelIdleTermination();
         for (var i = 0; i < this._workers.length; i++) {
             this._workers[i].worker.terminate();
             this._workers[i].resolveReady(false);
@@ -251,6 +318,7 @@ Ktx2WorkerPool.prototype = {
 
         delete this._pending[message.id];
         entry.outstanding--;
+        this._scheduleIdleTermination();
 
         if (message.type === 'error') {
             request.reject(new Error(message.message));
@@ -293,9 +361,14 @@ Ktx2WorkerPool.prototype = {
 
         if (this._workers.length === 0) {
             // Nothing left to fall back on but the main thread
+            this._cancelIdleTermination();
             this._disabled = true;
             notify.warn('all KTX2 transcode workers failed, transcoding on the main thread');
+            return;
         }
+
+        // The rejected requests may have been the last ones
+        this._scheduleIdleTermination();
     },
 
     _createWorkers: function() {
@@ -346,12 +419,19 @@ Ktx2WorkerPool.prototype = {
             }
         }
 
+        // Not counting down while the workers come up, terminating them half way would make
+        // this resolve with false and send KTX2Reader.init to the main thread transcoder
+        this._cancelIdleTermination();
+
         var readyPromises = [];
         for (var i = 0; i < this._workers.length; i++) {
             readyPromises.push(this._workers[i].ready);
         }
 
+        var self = this;
         return P.all(readyPromises).then(function(results) {
+            // Warmed up workers that never get a request should not stay around for good
+            self._scheduleIdleTermination();
             for (var result = 0; result < results.length; result++) {
                 if (results[result]) return true;
             }
@@ -375,6 +455,9 @@ Ktx2WorkerPool.prototype = {
      *          { width, height, targetName, levels: [ { width, height, data } ] }
      */
     transcode: function(arrayBuffer, candidates) {
+        // Busy again, the countdown restarts once the last request has been answered
+        this._cancelIdleTermination();
+
         if (this._workers.length === 0) {
             try {
                 this._createWorkers();
@@ -424,6 +507,10 @@ export default {
     },
     getWorkerSource: getWorkerSource,
     isWorkerSupported: isWorkerSupported,
+    // exposed so that a test can run a pool of its own on stand in workers, without touching
+    // the shared instance
+    Pool: Ktx2WorkerPool,
+    DEFAULT_IDLE_TIMEOUT: DEFAULT_IDLE_TIMEOUT,
     // exposed so that a test can drive the real worker source with a stand in for self,
     // browsers being the only place a genuine Worker can be created
     workerMain: workerMain

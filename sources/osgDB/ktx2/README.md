@@ -61,6 +61,11 @@ targets are acceptable, passes them to the worker by name, and maps the name tha
 a GL enum. It transcodes on the main thread instead when the browser has no workers, when
 `KTX2Reader.setWorkerCount(0)` has been called, or when the workers fail to come up.
 
+Each worker costs around 20 MB of RAM (its own V8 isolate, and a wasm heap that starts at
+16 MiB), so the pool terminates its workers once it has gone 15 seconds without a transcode
+request, and starts them again on the next one. `KTX2Reader.setIdleTimeout(milliseconds)`
+changes the delay, and 0 keeps the workers for the whole session.
+
 ## Updating the transcoder
 
 1. Download the new `KTX-Software-<version>-Web-msc_basis_transcoder` archive.

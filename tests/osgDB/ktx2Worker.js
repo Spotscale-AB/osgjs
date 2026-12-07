@@ -56,6 +56,98 @@ var startFakeWorker = function() {
     return fakeWorker;
 };
 
+var wait = function(milliseconds) {
+    return new Promise(function(resolve) {
+        setTimeout(resolve, milliseconds);
+    });
+};
+
+//
+// Runs a test against a pool of its own whose workers are stand ins, since node has no Worker.
+// The stand in answers init with ready by itself, and leaves transcode requests for the test
+// to answer with answerAll, so that the test decides when the pool goes idle.
+//
+var withStandInWorkers = function(run) {
+    var workers = [];
+
+    var StandInWorker = function() {
+        this.onmessage = undefined;
+        this.onerror = undefined;
+        this.terminated = false;
+        this.requests = [];
+        workers.push(this);
+    };
+    StandInWorker.prototype = {
+        postMessage: function(message) {
+            if (this.terminated) return;
+            if (message.type === 'init') {
+                var self = this;
+                setTimeout(function() {
+                    if (self.terminated) return;
+                    self.onmessage({ data: { type: 'ready', id: message.id } });
+                }, 0);
+            } else if (message.type === 'transcode') {
+                this.requests.push(message.id);
+            }
+        },
+        terminate: function() {
+            this.terminated = true;
+        }
+    };
+
+    var answerAll = function() {
+        for (var i = 0; i < workers.length; i++) {
+            var worker = workers[i];
+            while (worker.requests.length > 0 && !worker.terminated) {
+                worker.onmessage({
+                    data: {
+                        type: 'result',
+                        id: worker.requests.shift(),
+                        width: 4,
+                        height: 4,
+                        targetName: 'BC7_RGBA',
+                        levels: []
+                    }
+                });
+            }
+        }
+    };
+
+    var savedWorker = window.Worker;
+    var savedCreate = window.URL.createObjectURL;
+    var savedRevoke = window.URL.revokeObjectURL;
+    window.Worker = StandInWorker;
+    window.URL.createObjectURL = function() {
+        return 'blob:stand-in';
+    };
+    window.URL.revokeObjectURL = function() {};
+
+    var pool = new ktx2Worker.Pool();
+    pool.setWorkerCount(2);
+
+    var restore = function() {
+        pool.terminate();
+        window.Worker = savedWorker;
+        window.URL.createObjectURL = savedCreate;
+        window.URL.revokeObjectURL = savedRevoke;
+    };
+
+    return Promise.resolve()
+        .then(function() {
+            return run(pool, workers, answerAll);
+        })
+        .then(
+            function(result) {
+                restore();
+                return result;
+            },
+            function(error) {
+                restore();
+                throw error;
+            }
+        );
+};
+
 export default function() {
     test('ktx2Worker.getWorkerSource carries the transcoder, the core and the message loop', function() {
         var source = KTX2Reader.getWorkerSource();
@@ -174,5 +266,116 @@ export default function() {
         assert.isFalse(ktx2Worker.isWorkerSupported());
         assert.isFalse(ktx2Worker.instance().isAvailable());
         assert.isAbove(ktx2Worker.instance().getWorkerCount(), 0, 'a default count is still set');
+    });
+
+    test('ktx2Worker terminates idle workers by default', function() {
+        var pool = new ktx2Worker.Pool();
+        assert.equal(pool.getIdleTimeout(), ktx2Worker.DEFAULT_IDLE_TIMEOUT);
+        assert.isAbove(pool.getIdleTimeout(), 0);
+
+        pool.setIdleTimeout(-1);
+        assert.equal(pool.getIdleTimeout(), 0, 'a negative timeout keeps the workers');
+        pool.setIdleTimeout(Infinity);
+        assert.isAtMost(pool.getIdleTimeout(), 2147483647, 'setTimeout would fire at once');
+    });
+
+    test('ktx2Worker terminates its workers once idle and starts them again', function() {
+        return withStandInWorkers(function(pool, workers, answerAll) {
+            pool.setIdleTimeout(20);
+            assert.isTrue(pool.isAvailable(), 'the stand in workers should make the pool usable');
+
+            var first = pool.transcode(new ArrayBuffer(8), []);
+            assert.equal(pool.getRunningWorkerCount(), 2);
+
+            return wait(50)
+                .then(function() {
+                    assert.equal(
+                        pool.getRunningWorkerCount(),
+                        2,
+                        'workers with a request in flight are not idle'
+                    );
+                    answerAll();
+                    return first;
+                })
+                .then(function(result) {
+                    assert.equal(result.targetName, 'BC7_RGBA');
+                    assert.equal(pool.getRunningWorkerCount(), 2, 'not before the timeout');
+                    return wait(50);
+                })
+                .then(function() {
+                    assert.equal(pool.getRunningWorkerCount(), 0, 'idle workers are terminated');
+                    assert.isTrue(workers[0].terminated && workers[1].terminated);
+
+                    var second = pool.transcode(new ArrayBuffer(8), []);
+                    assert.equal(pool.getRunningWorkerCount(), 2, 'a new request restarts them');
+                    assert.equal(workers.length, 4);
+                    answerAll();
+                    return second;
+                })
+                .then(function(result) {
+                    assert.equal(result.targetName, 'BC7_RGBA');
+                });
+        });
+    });
+
+    test('ktx2Worker restarts the idle countdown on every request', function() {
+        return withStandInWorkers(function(pool, workers, answerAll) {
+            pool.setIdleTimeout(40);
+
+            var first = pool.transcode(new ArrayBuffer(8), []);
+            answerAll();
+            return first
+                .then(function() {
+                    return wait(25);
+                })
+                .then(function() {
+                    var second = pool.transcode(new ArrayBuffer(8), []);
+                    answerAll();
+                    return second;
+                })
+                .then(function() {
+                    // 50 ms after the first answer, but only 25 after the second
+                    return wait(25);
+                })
+                .then(function() {
+                    assert.equal(pool.getRunningWorkerCount(), 2, 'the countdown starts over');
+                    return wait(50);
+                })
+                .then(function() {
+                    assert.equal(pool.getRunningWorkerCount(), 0);
+                });
+        });
+    });
+
+    test('ktx2Worker terminates warmed up workers that never get a request', function() {
+        return withStandInWorkers(function(pool) {
+            pool.setIdleTimeout(20);
+            return pool
+                .warmUp()
+                .then(function(ready) {
+                    assert.isTrue(ready, 'warming up must not be cut short by the countdown');
+                    assert.equal(pool.getRunningWorkerCount(), 2);
+                    return wait(50);
+                })
+                .then(function() {
+                    assert.equal(pool.getRunningWorkerCount(), 0);
+                });
+        });
+    });
+
+    test('ktx2Worker keeps its workers with an idle timeout of 0', function() {
+        return withStandInWorkers(function(pool, workers, answerAll) {
+            pool.setIdleTimeout(0);
+            var request = pool.transcode(new ArrayBuffer(8), []);
+            answerAll();
+            return request
+                .then(function() {
+                    return wait(50);
+                })
+                .then(function() {
+                    assert.equal(pool.getRunningWorkerCount(), 2);
+                    assert.isFalse(workers[0].terminated);
+                });
+        });
     });
 }
