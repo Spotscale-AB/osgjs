@@ -46,7 +46,8 @@ var startQueuedHierarchyRequests = function () {
     while ( hierarchyRequestsActive < MAX_HIERARCHY_REQUESTS && hierarchyRequestQueue.length > 0 ) {
         var request = hierarchyRequestQueue.shift();
         hierarchyRequestsActive++;
-        P.resolve( requestFile( request.url, {
+        // P.try turns a synchronous throw into a rejection, so the slot is always released
+        P.try( requestFile.bind( null, request.url, {
             responseType: 'arraybuffer'
         } ) ).then( request.resolve, request.reject ).finally( function () {
             hierarchyRequestsActive--;

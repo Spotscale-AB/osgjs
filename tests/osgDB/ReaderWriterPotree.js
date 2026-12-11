@@ -2,6 +2,7 @@ import { assert } from 'chai';
 import ReaderWriterPotree from 'osgPlugins/ReaderWriterPotree';
 import BoundingBox from 'osg/BoundingBox';
 import notify from 'osg/notify';
+import { setRequestTransform } from 'osgDB/requestFile';
 import { vec3 } from 'osg/glMatrix';
 
 // Hierarchy entries are (uint8 child mask, uint32 point count), breadth first
@@ -164,6 +165,53 @@ export default function() {
             function(err) {
                 stats.restore();
                 assert.equal(err.type, 'error');
+            }
+        );
+    });
+    test('ReaderWriterPotree releases request slots when requestFile throws', function() {
+        var files = {};
+        var reader = new ReaderWriterPotree();
+        var paths = ['http://host/throwsub/data/', 'http://host/throwroot/data/', 'http://host/after/data/'];
+        paths.forEach(function(databasePath) {
+            addCloudFiles(files, databasePath);
+        });
+        // More throwing requests than there are slots
+        var throwing = [paths[1] + 'r/r.hrc'];
+        for (var i = 0; i < 10; i++) throwing.push(paths[0] + 'r/0' + i % 8 + '/r0' + i % 8 + '.hrc');
+        throwing.push(paths[0] + 'r/10/r10.hrc', paths[0] + 'r/11/r11.hrc');
+        var stats = installFakeXhr(files);
+        var warn = notify.warn;
+        notify.warn = function() {};
+        setRequestTransform(function(url) {
+            if (throwing.indexOf(url) !== -1) throw new Error('transform failed');
+            return undefined;
+        });
+        var restore = function() {
+            stats.restore();
+            notify.warn = warn;
+            setRequestTransform(null);
+        };
+        var outcomes = paths.map(function(databasePath) {
+            return reader.readHierarchyFile(createState(reader, databasePath)).then(
+                function(nodes) {
+                    return countLevel(nodes, 3);
+                },
+                function(err) {
+                    return err.message;
+                }
+            );
+        });
+        return Promise.all(outcomes).then(
+            function(results) {
+                restore();
+                assert.equal(results[0], 54, 'sub files that threw are left out');
+                assert.equal(results[1], 'transform failed');
+                assert.equal(results[2], 64, 'a later cloud still loads');
+                assert.equal(stats.active, 0);
+            },
+            function(err) {
+                restore();
+                throw err;
             }
         );
     });
