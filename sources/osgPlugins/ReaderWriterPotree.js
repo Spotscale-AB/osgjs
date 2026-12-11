@@ -36,6 +36,36 @@ PointAttributeNames.ROTATION = 13;
 // For float value shader usage, e.g. GSD:
 PointAttributeNames.FLOAT_VALUE = 14;
 
+// Hierarchy (.hrc) requests in flight across all point clouds. Without a limit, many clouds
+// loading at once fail with ERR_INSUFFICIENT_RESOURCES.
+var MAX_HIERARCHY_REQUESTS = 8;
+var hierarchyRequestsActive = 0;
+var hierarchyRequestQueue = [];
+
+var startQueuedHierarchyRequests = function () {
+    while ( hierarchyRequestsActive < MAX_HIERARCHY_REQUESTS && hierarchyRequestQueue.length > 0 ) {
+        var request = hierarchyRequestQueue.shift();
+        hierarchyRequestsActive++;
+        P.resolve( requestFile( request.url, {
+            responseType: 'arraybuffer'
+        } ) ).then( request.resolve, request.reject ).finally( function () {
+            hierarchyRequestsActive--;
+            startQueuedHierarchyRequests();
+        } );
+    }
+};
+
+var requestHierarchyFile = function ( url ) {
+    return new P( function ( resolve, reject ) {
+        hierarchyRequestQueue.push( {
+            url: url,
+            resolve: resolve,
+            reject: reject
+        } );
+        startQueuedHierarchyRequests();
+    } );
+};
+
 
 var PointAttribute = function ( name, size, numElements ) {
     this.name = name;
@@ -172,32 +202,24 @@ ReaderWriterPotree.prototype = {
     readHierarchyFile: function ( state ) {
         var rootHrcUrl = state.databasePath + 'r/r.hrc';
         var self = this;
-        return new P(function(resolve) {
-            requestFile( rootHrcUrl, {
-                responseType: 'arraybuffer'
-            } ).then( function ( arrayBuffer ) {
-                var nodes = {};
-                self.readHierarchy( arrayBuffer, 'r', nodes, state );
-                // Read sub-hierarchy folders
-                var subPromises = [];
-                for (let name in nodes) {
-                    var node = nodes[name];
-                    if (node.level >= state.pco.hierarchyStepSize) {
-                        var subHrcUrl = state.databasePath + 'r/' + name.substr(1) + '/' + name + '.hrc';
-                        var subFilePromise = requestFile( subHrcUrl, {
-                            responseType: 'arraybuffer'
-                        } );
-                        subPromises.push(subFilePromise);
-                        subFilePromise.then( function ( arrayBuffer ) {
-                            var fromNum = Object.keys(nodes).length;
-                            self.readHierarchy( arrayBuffer, name, nodes, state );
-                        }.bind( name ) );
-                    }            
+        return requestHierarchyFile( rootHrcUrl ).then( function ( arrayBuffer ) {
+            var nodes = {};
+            self.readHierarchy( arrayBuffer, 'r', nodes, state );
+            // Read sub-hierarchy folders, a failed one only leaves out its branch
+            var subPromises = [];
+            Object.keys( nodes ).forEach( function ( name ) {
+                var node = nodes[ name ];
+                if ( node.level >= state.pco.hierarchyStepSize ) {
+                    var subHrcUrl = state.databasePath + 'r/' + name.substr( 1 ) + '/' + name + '.hrc';
+                    subPromises.push( requestHierarchyFile( subHrcUrl ).then( function ( subBuffer ) {
+                        self.readHierarchy( subBuffer, name, nodes, state );
+                    } ).catch( function ( err ) {
+                        notify.warn( 'Failed reading point cloud hierarchy ' + subHrcUrl + ': ' + ( err && err.type ? err.type : err ) );
+                    } ) );
                 }
-
-                P.all(subPromises).then(function() {
-                    resolve(nodes);
-                } );
+            } );
+            return P.all( subPromises ).then( function () {
+                return nodes;
             } );
         } );
     },
