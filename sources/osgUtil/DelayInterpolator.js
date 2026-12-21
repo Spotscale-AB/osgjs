@@ -23,9 +23,13 @@ DelayInterpolator.prototype = {
         // (otherwise we'd have to adjust the _delay values by multiplying to 60 )
         var dtDelay = Math.min(1.0, this._delay * dt * 60.0);
         for (var i = 0, l = this._current.length; i < l; i++) {
-            var d = (this._target[i] - this._current[i]) * dtDelay;
-            this._delta[i] = d;
-            this._current[i] += d;
+            var previous = this._current[i];
+            this._current[i] += (this._target[i] - previous) * dtDelay;
+            // The delta is the change actually stored. Close to the target the step gets smaller than
+            // the Float32Array can resolve, so current stops changing, and the delta must then be zero
+            // too. Otherwise the manipulator keeps applying the tiny step every frame, the camera
+            // creeps forever and the viewer never stops rendering.
+            this._delta[i] = this._current[i] - previous;
         }
         return this._delta;
     },
